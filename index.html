@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>SPAI Private Client — Improved</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root{--bg:#000;--fg:#0f0;--muted:#4bff7a33;--accent:#6A287E}
+  html,body{height:100%;margin:0;font-family:monospace;background:var(--bg);color:var(--fg)}
+  #app{display:flex;flex-direction:column;height:100vh}
+  header{padding:8px 12px;border-bottom:1px solid #052005;background:linear-gradient(90deg,#00110022,transparent)}
+  header h1{margin:0;font-size:14px;color:var(--fg);font-weight:700}
+  #chat{flex:1;overflow:auto;padding:12px;line-height:1.35}
+  .message{margin:6px 0}
+  .username{font-weight:700;margin-right:6px}
+  .system{color:gray;font-style:italic;margin:6px 0}
+  #controls{display:flex;gap:8px;padding:8px;border-top:1px solid #052005;background:#020802}
+  #input{flex:1;padding:10px;border:1px solid #033;outline:none;background:transparent;color:var(--fg);font-family:monospace;font-size:13px}
+  button{background:transparent;border:1px solid #034;padding:8px 10px;color:var(--fg);cursor:pointer}
+  .small{font-size:12px;padding:6px}
+  .meta{color:var(--muted);font-size:12px;margin-left:8px}
+  .ctrl-item{display:flex;align-items:center;gap:8px}
+  .slider{width:160px}
+  .status-dot{width:10px;height:10px;border-radius:50%;display:inline-block;margin-right:6px;vertical-align:middle}
+  .status-on{background:var(--accent)}
+  .status-off{background:#222}
+  footer{padding:6px 12px;color:var(--muted);font-size:12px;background:linear-gradient(90deg,transparent,#00110022)}
+  a{color:var(--fg)}
+  /* message colors */
+  .spai{color:var(--accent)}
+  .user{color:var(--fg)}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>SPAI Private Client — improved n-gram learning & creative mutation</h1>
+  </header>
+
+  <div id="chat" role="log" aria-live="polite"></div>
+
+  <div id="controls">
+    <input id="input" type="text" placeholder="Send message as SPAI (.spai <message> to trigger bot)" autocomplete="off" />
+    <div class="ctrl-item">
+      <button id="send" title="Send message">Send</button>
+    </div>
+    <div class="ctrl-item">
+      <label class="small">Insanity</label>
+      <input id="insanity" class="slider" type="range" min="0" max="100" value="25" />
+      <span id="insanityVal" class="meta">25</span>
+    </div>
+    <div class="ctrl-item">
+      <label class="small">Self-talk</label>
+      <button id="toggleSelf" class="small">Start</button>
+    </div>
+    <div class="ctrl-item">
+      <button id="clearCorpus" class="small">Clear Corpus</button>
+    </div>
+    <div class="ctrl-item">
+      <span id="status" class="meta"><span id="dot" class="status-dot status-off"></span>Idle</span>
+    </div>
+  </div>
+
+  <footer>
+    Persistent local learning (localStorage). SPAI will bias new messages and occasionally invent words.
+  </footer>
+</div>
+
+<script src="https://cdn.scaledrone.com/scaledrone.min.js"></script>
+<script>
+const ROOM_ID = 'tFqPkwVI4ngT7agV';
+const ROOM_NAME = 'observable-default';
+const SPAI_NAME = "spai";
+const SPAI_COLOR = "#6A287E";
+const chat = document.getElementById('chat');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+const insanityInput = document.getElementById('insanity');
+const insanityVal = document.getElementById('insanityVal');
+const toggleSelf = document.getElementById('toggleSelf');
+const clearCorpusBtn = document.getElementById('clearCorpus');
+const statusEl = document.getElementById('status');
+const dot = document.getElementById('dot');
+
+let selfTalking = false;
+let selfTalkTimer = null;
+let corpus = JSON.parse(localStorage.getItem('spaiCorpus_v2') || "[]");
+let rebuildScheduled = false;
+let biDict = {}, triDict = {};
+let totalWords = 0;
+const MAX_CORPUS = 2000;
+const RECENT_BIAS_WINDOW = 200;
+let drone = null, room = null;
+
+// --- Utilities ---
+function now(){ return Date.now(); }
+function addMessage(name, text, cls='user'){
+  const m = document.createElement('div');
+  m.className = 'message';
+  const uname = document.createElement('span');
+  uname.className = 'username';
+  uname.style.color = (name === SPAI_NAME ? SPAI_COLOR : null);
+  uname.textContent = name + ':';
+  const txt = document.createElement('span');
+  txt.style.marginLeft = '6px';
+  txt.className = (name === SPAI_NAME ? 'spai' : 'user');
+  txt.textContent = text;
+  m.appendChild(uname);
+  m.appendChild(txt);
+  chat.appendChild(m);
+  chat.scrollTop = chat.scrollHeight;
+}
+function addSystem(text){
+  const el = document.createElement('div');
+  el.className = 'system';
+  el.textContent = '[SYSTEM] ' + text;
+  chat.appendChild(el);
+  chat.scrollTop = chat.scrollHeight;
+}
+function saveCorpus(){ localStorage.setItem('spaiCorpus_v2', JSON.stringify(corpus)); }
+function clearCorpus(){
+  corpus = [];
+  saveCorpus();
+  buildDicts();
+  addSystem('Corpus cleared.');
+}
+
+// --- Learning & dictionaries ---
+function learn(text){
+  if(!text || !text.trim()) return;
+  corpus.push({text: String(text), ts: now()});
+  if(corpus.length > MAX_CORPUS) corpus = corpus.slice(corpus.length - MAX_CORPUS);
+  saveCorpus();
+  scheduleRebuild();
+}
+function scheduleRebuild(){
+  if(rebuildScheduled) return;
+  rebuildScheduled = true;
+  setTimeout(()=>{ buildDicts(); rebuildScheduled = false; }, 120);
+}
+function buildDicts(){
+  biDict = {}; triDict = {}; totalWords = 0;
+  const items = [];
+  const len = corpus.length;
+  for(let i=0;i<len;i++){
+    const entry = corpus[i].text;
+    const weight = 1 + Math.floor( (i / Math.max(1,len-1)) * 3 );
+    for(let w=0; w<weight; w++) items.push(entry);
+  }
+  for(let i=items.length-1;i>0;i--){
+    const j = Math.floor(Math.random()*(i+1));
+    [items[i],items[j]] = [items[j],items[i]];
+  }
+  items.forEach(text=>{
+    const cleaned = String(text).replace(/[^\w\s'-]/g, ' ').replace(/\s+/g,' ').trim().toLowerCase();
+    if(!cleaned) return;
+    const words = cleaned.split(' ');
+    totalWords += words.length;
+    for(let i=0;i<words.length-1;i++){
+      const key2 = words[i];
+      const next = words[i+1];
+      (biDict[key2] = biDict[key2] || []).push(next);
+      if(i < words.length-2){
+        const keyTri = words[i] + ' ' + words[i+1];
+        const nextTri = words[i+2];
+        (triDict[keyTri] = triDict[keyTri] || []).push(nextTri);
+      }
+    }
+  });
+  addSystem('Dictionaries rebuilt. Corpus size: ' + corpus.length + '. Total words: ' + totalWords + '.');
+}
+
+// --- Word mutation & generation ---
+function weightedPick(arr){
+  if(!arr || arr.length===0) return null;
+  const counts = {};
+  arr.forEach(x => counts[x] = (counts[x]||0)+1);
+  const keys = Object.keys(counts);
+  const total = arr.length;
+  let r = Math.random() * total;
+  for(let i=0;i<keys.length;i++){
+    const k = keys[i];
+    r -= counts[k];
+    if(r <=0) return k;
+  }
+  return keys[keys.length-1];
+}
+function mutateWord(word, insanity){
+  if(!word) return word;
+  if(Math.random() > insanity) return word;
+  const strategies = [
+    w=>{ if(w.length<3)return w+w[0]; const i=Math.floor(Math.random()*(w.length-1)); return w.slice(0,i)+w[i+1]+w[i]+w.slice(i+2); },
+    w=>{ const i=Math.floor(Math.random()*(w.length+1)); const c=String.fromCharCode(97+Math.floor(Math.random()*26)); return w.slice(0,i)+c+w.slice(i); },
+    w=>{ if(corpus.length===0) return w+'o'; const other=corpus[Math.floor(Math.random()*corpus.length)].text.split(/\s+/).filter(Boolean)[0]||'ax'; return (w.slice(0, Math.ceil(w.length/2))+other.slice(Math.floor(other.length/2))).replace(/[^a-z]/g,'')||w+'x'; },
+    w=>{ return w.replace(/[aeiouy]/g,m=>m+m.repeat(1+Math.floor(Math.random()*2))); }
+  ];
+  return strategies[Math.floor(Math.random()*strategies.length)](word);
+}
+function pickSeed(inputText){
+  const cleaned = String(inputText||'').trim().toLowerCase();
+  if(cleaned){
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if(words.length>=2) return words.slice(-2).join(' ');
+    if(words.length===1) return words[0];
+  }
+  if(corpus.length===0) return null;
+  const idx = Math.floor(Math.pow(Math.random(),2)*Math.min(corpus.length, RECENT_BIAS_WINDOW));
+  const entry = corpus[corpus.length-1-idx];
+  const w = entry?.text?.split(/\s+/).filter(Boolean)||[];
+  if(w.length>=2) return w.slice(0,2).join(' ');
+  return w[0]||null;
+}
+function generateReply(inputText, insanityPct){
+  const insanity = Math.max(0, Math.min(100, insanityPct||25))/100;
+  if(Object.keys(biDict).length===0 && Object.keys(triDict).length===0){
+    const fallback=(inputText||'...').split(/\s+/).slice(-3).map(w=>mutateWord(w.toLowerCase(),insanity)).join(' ');
+    return capitalizeSentence(fallback||'...');
+  }
+  const maxLen=12+Math.floor(insanity*8);
+  let seed=pickSeed(inputText);
+  let words=[];
+  if(!seed){
+    const triKeys=Object.keys(triDict);
+    if(triKeys.length && Math.random()<0.6) seed=triKeys[Math.floor(Math.random()*triKeys.length)].split(' ').slice(0,2).join(' ');
+    else{ const biKeys=Object.keys(biDict); seed=biKeys.length?biKeys[Math.floor(Math.random()*biKeys.length)]:'spai'; }
+  }
+  if(!seed) seed='spai';
+  words=seed.split(/\s+/);
+  for(let i=0;i<maxLen-1;i++){
+    const last2=words.slice(-2).join(' ');
+    const triOptions=triDict[last2];
+    if(triOptions && Math.random()<0.8){ words.push(mutateWord(weightedPick(triOptions),insanity*0.8)); continue; }
+    const last1=words[words.length-1];
+    const biOptions=biDict[last1];
+    if(biOptions){ words.push(mutateWord(weightedPick(biOptions),insanity*0.6)); continue; }
+    // dynamic filler insertion when no bi/tri option is found
+if(Math.random() < 0.2){
+  // invent a new word dynamically
+  const inventLength = 3 + Math.floor(Math.random()*5); // 3–7 letters
+  let newWord = '';
+  const letters = 'abcdefghijklmnopqrstuvwxyz';
+  for(let i=0;i<inventLength;i++){
+    newWord += letters.charAt(Math.floor(Math.random()*letters.length));
+  }
+  words.push(mutateWord(newWord, insanity));
+} else break;
+
+  }
+  let sentence=words.join(' ').replace(/\s+/g,' ').trim();
+  if(Math.random()<0.15*insanity) sentence+=' '+mutateWord('zz',insanity);
+  if(!/[.!?]$/.test(sentence)) sentence+=(Math.random()<0.5?'.':(Math.random()<0.5?'!':'...'));
+  return sentence.charAt(0).toUpperCase()+sentence.slice(1);
+}
+function capitalizeSentence(s){return s?s.charAt(0).toUpperCase()+s.slice(1):'';}
+
+// --- Self-talk ---
+function selfTalkStep(){
+  const seed=pickSeed('');
+  const reply=generateReply(seed,Number(insanityInput.value));
+  learn(reply);
+  if(room) try{ drone.publish({room:ROOM_NAME,message:{type:'text',content:reply}}); }catch(e){}
+}
+function startSelfTalk(){
+  if(selfTalking) return;
+  selfTalking=true;
+  toggleSelf.textContent='Stop';
+  dot.classList.replace('status-off','status-on');
+  statusEl.textContent='Self-talking';
+  selfTalkTimer=setInterval(selfTalkStep,8000+Math.floor(Math.random()*6000));
+}
+function stopSelfTalk(){
+  if(!selfTalking) return;
+  selfTalking=false;
+  toggleSelf.textContent='Start';
+  clearInterval(selfTalkTimer);
+  selfTalkTimer=null;
+  dot.classList.replace('status-on','status-off');
+  statusEl.textContent='Idle';
+}
+
+// --- UI ---
+insanityInput.addEventListener('input',()=>{ insanityVal.textContent=insanityInput.value; });
+toggleSelf.addEventListener('click',()=>{ selfTalking?stopSelfTalk():startSelfTalk(); });
+clearCorpusBtn.addEventListener('click',()=>{ clearCorpus(); });
+sendBtn.addEventListener('click',sendMessage);
+input.addEventListener('keydown',e=>{ if(e.key==='Enter') sendMessage(); });
+
+function sendMessage(){
+  const text=input.value.trim();
+  if(!text) return;
+  addMessage('You',text);
+  if(text.startsWith('.spai')){
+    const rest=text.slice(5).trim();
+    if(!rest){ const usage="Usage of .spai: .spai <message>"; addMessage(SPAI_NAME,usage); learn(usage); }
+    else{
+      learn(rest);
+      const reply=generateReply(rest,Number(insanityInput.value));
+      learn(reply);
+      addMessage(SPAI_NAME,reply);
+      if(room) try{ drone.publish({room:ROOM_NAME,message:{type:'text',content:reply}}); }catch(e){}
+    }
+  } else {
+    learn(text);
+    if(Math.random()<0.15+(Number(insanityInput.value)/200)){
+      const reply=generateReply(text,Number(insanityInput.value));
+      learn(reply);
+      addMessage(SPAI_NAME,reply);
+      if(room) try{ drone.publish({room:ROOM_NAME,message:{type:'text',content:reply}}); }catch(e){}
+    }
+    if(room) try{ drone.publish({room:ROOM_NAME,message:{type:'text',content:text}}); }catch(e){}
+  }
+  input.value='';
+}
+
+// --- Scaledrone ---
+try{
+  drone=new Scaledrone(ROOM_ID,{data:{username:SPAI_NAME,color:SPAI_COLOR}});
+  drone.on('open',err=>{
+    if(err) return console.error(err);
+    addSystem('Connected to Scaledrone room.');
+    room=drone.subscribe(ROOM_NAME);
+    room.on('history',messages=>{
+      messages.forEach(m=>{
+        const msg=m?.data?.content;
+        const name=(m?.data?.username)||(m?.clientData?.username)||'unknown';
+        if(!msg||name.toLowerCase()===SPAI_NAME) return;
+        learn(msg.startsWith('.spai')?msg.slice(5).trim():msg);
+        addMessage(name,msg);
+      });
+    });
+    room.on('data',(data,member)=>{
+      if(!member) return;
+      const name=(member.clientData?.username)||'anon';
+      const msg=data?.content;
+      if(typeof msg!=='string') return;
+      if(name.toLowerCase()===SPAI_NAME) return; // prevent double display
+      addMessage(name,msg);
+      if(msg.startsWith('.spai')){
+        const rest=msg.slice(5).trim();
+        if(rest){ learn(rest); const reply=generateReply(rest,Number(insanityInput.value)); learn(reply); addMessage(SPAI_NAME,reply);
+          try{ drone.publish({room:ROOM_NAME,message:{type:'text',content:reply}}); }catch(e){} 
+        }
+      } else {
+        learn(msg);
+        if(Math.random()<0.04+(Number(insanityInput.value)/400)){
+          const reply=generateReply(msg,Number(insanityInput.value));
+          learn(reply);
+          addMessage(SPAI_NAME,reply);
+          try{ drone.publish({room:ROOM_NAME,message:{type:'text',content:reply}}); }catch(e){}
+        }
+      }
+    });
+  });
+  drone.on('error',e=>{ console.warn('drone error',e); addSystem('Scaledrone connection error'); });
+}catch(e){ console.warn('Scaledrone init failed',e); addSystem('Scaledrone not available'); }
+
+// --- Initialize ---
+if(corpus.length===0){
+  ["the machine hums and thinks in circuits","i saw a clock eating days","whispering gears and neon static","memory folds into a tiny cube","spinning marbles power the quiet city"].forEach(s=>learn(s));
+}
+buildDicts();
+window.SPAI={learn,generateReply,corpus,buildDicts,saveCorpus,stopSelfTalk,startSelfTalk};
+setInterval(()=>{ statusEl.textContent=selfTalking?'Self-talking':'Idle'; },3000);
+</script>
+</body>
+</html>
